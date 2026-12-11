@@ -3,6 +3,7 @@
 #include <linux/clk-provider.h>
 #include <linux/clkdev.h>
 #include <linux/module.h>
+#include <linux/netdevice.h>
 #include <linux/platform_device.h>
 #include <linux/delay.h>
 #include <linux/version.h>
@@ -13,6 +14,84 @@
 static int max_speed = 1000;
 module_param(max_speed, int, 0644);
 MODULE_PARM_DESC(max_speed, "Max link speed: 1000 (default) or 100");
+
+static int open_retries = 5;
+module_param(open_retries, int, 0644);
+MODULE_PARM_DESC(open_retries, "Retries when the first open fails (DMA reset timeout), default 5");
+
+static int open_retry_delay_ms = 200;
+module_param(open_retry_delay_ms, int, 0644);
+MODULE_PARM_DESC(open_retry_delay_ms, "Initial delay between open retries in milliseconds, doubled after each failure, default 200");
+
+#define OPEN_RETRY_MAX_DELAY_MS 2000
+
+/* stmmac_open() is not exported, so keep the original pointer from the
+ * netdev_ops installed by stmmac_dvr_probe() and wrap it.
+ *
+ * On this board the first open right after boot can fail with
+ * "Failed to reset the dma" / "stmmac_hw_setup: DMA engine initialization
+ * failed" because the GMAC and PHY power-up sequence is still settling.
+ * A second open then succeeds, so retry the whole open path (which re-runs
+ * the MAC/DMA reset) a few times instead of leaving the interface down.
+ */
+static int (*phytium_stmmac_open)(struct net_device *dev);
+
+static int phytium_open_with_retry(struct net_device *dev)
+{
+	unsigned int delay = open_retry_delay_ms;
+	int ret, i;
+
+	for (i = 0; i <= open_retries; i++) {
+		ret = phytium_stmmac_open(dev);
+		if (!ret)
+			return 0;
+
+		if (i == open_retries)
+			break;
+
+		netdev_warn(dev, "open failed (%d), retry %d/%d in %u ms\n",
+			    ret, i + 1, open_retries, delay);
+		msleep(delay);
+		if (delay < OPEN_RETRY_MAX_DELAY_MS / 2)
+			delay *= 2;
+		else
+			delay = OPEN_RETRY_MAX_DELAY_MS;
+	}
+
+	netdev_err(dev, "open failed after %d retries (%d)\n", open_retries, ret);
+	return ret;
+}
+
+static int dwmac_phytium_setup_open_retry(struct platform_device *pdev)
+{
+	struct net_device *ndev = platform_get_drvdata(pdev);
+	struct net_device_ops *ops;
+
+	if (open_retries < 0)
+		open_retries = 0;
+	if (open_retry_delay_ms < 0)
+		open_retry_delay_ms = 0;
+	if (open_retries > 30)
+		open_retries = 30;
+	if (open_retries == 0)
+		return 0;
+
+	if (!ndev || !ndev->netdev_ops || !ndev->netdev_ops->ndo_open)
+		return -EINVAL;
+
+	ops = devm_kmemdup(&pdev->dev, ndev->netdev_ops, sizeof(*ops), GFP_KERNEL);
+	if (!ops)
+		return -ENOMEM;
+
+	phytium_stmmac_open = ops->ndo_open;
+	ops->ndo_open = phytium_open_with_retry;
+	ndev->netdev_ops = ops;
+
+	dev_info(&pdev->dev, "open retry enabled: %d retries, %d ms delay\n",
+		 open_retries, open_retry_delay_ms);
+
+	return 0;
+}
 
 static int dwmac_phytium_get_resources(struct platform_device *pdev,
 				struct stmmac_resources *stmmac_res)
@@ -192,10 +271,17 @@ static int dwmac_phytium_probe(struct platform_device *pdev)
 	usleep_range(10000, 15000);
 
 	ret = stmmac_dvr_probe(&pdev->dev, plat_dat, &stmmac_res);
-	if (ret && plat_dat->stmmac_clk)
-		clk_disable_unprepare(plat_dat->stmmac_clk);
+	if (ret) {
+		if (plat_dat->stmmac_clk)
+			clk_disable_unprepare(plat_dat->stmmac_clk);
+		return ret;
+	}
 
-	return ret;
+	ret = dwmac_phytium_setup_open_retry(pdev);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to enable open retry: %d\n", ret);
+
+	return 0;
 }
 
 static const struct acpi_device_id dwmac_phytium_acpi_match[] = {

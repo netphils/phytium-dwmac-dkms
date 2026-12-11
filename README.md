@@ -58,3 +58,31 @@ dwmac-phytium FTGM0001:00 enaftgm1i0: stmmac_setup_dma_desc: DMA descriptors all
 > 更「正统」的修法是让固件在 DSDT 中为 `FTGM0001` 补上 `_CCA (1)`，内核便会走 `DEV_DMA_COHERENT` 正常路径；但改固件不现实，故在驱动侧兜底。
 >
 > 注：飞腾官方内核里的 `dwmac-phytium` 驱动匹配的 ACPI HID 是 `PHYT0004`，与本机型 DSDT 中的 `FTGM0001` 不同，官方原版在这类整机上不会绑定。
+
+## 本仓库追加的补丁：开机首次 `open` 复位超时重试
+
+问题现象：开机后模块已自动加载、PHY 和 MAC 也能识别，但首次 `ip link set <iface> up`（通常是 NetworkManager 自动激活时）偶发失败，接口停在 `DOWN` / `unavailable`，内核日志报：
+
+```
+dwmac-phytium FTGM0001:00 enaftgm1i0: Failed to reset the dma
+dwmac-phytium FTGM0001:00 enaftgm1i0: stmmac_hw_setup: DMA engine initialization failed
+dwmac-phytium FTGM0001:00 enaftgm1i0: __stmmac_open: Hw setup failed
+```
+
+根因：该板卡的 GMAC 时钟/复位由固件（ACPI/DSDT）管理，驱动里的 `stmmac_clk` 只是为了满足 stmmac 框架而注册的软件固定频率时钟（`clk_csr = -1`、`pclk = NULL`）。开机早期首次 `open` 与固件侧上电/复位时序存在竞态，GMAC 的 DMA 软复位偶发超时；再次 `open`（即重新执行一遍复位）通常就能成功。因此模块本身没有问题，重载模块或手动 `ip link up` 都能恢复。
+
+补丁内容：`stmmac_open()` 未导出，驱动在 `stmmac_dvr_probe()` 成功后复制一份 `net_device_ops`，包一层 `ndo_open`：首次 `open` 失败时按指数退避重试，默认 5 次、初始间隔 200 ms（上限 2 s），并在日志中打印每次重试：
+
+```
+open failed (-16), retry 1/5 in 200 ms
+```
+
+重试次数与间隔可通过模块参数调整：
+
+```bash
+sudo modprobe dwmac_phytium open_retries=10 open_retry_delay_ms=100
+# 或写入 /etc/modprobe.d/phytium-dwmac.conf:
+options dwmac_phytium open_retries=10 open_retry_delay_ms=100
+```
+
+将 `open_retries` 设为 `0` 可关闭该重试行为。该补丁不改变硬件复位流程本身，只是让首次复位超时后自动重试整个 `open`（内含 MAC/DMA 复位），避免接口一直停在 `unavailable`。
