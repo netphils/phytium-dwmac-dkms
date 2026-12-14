@@ -21,8 +21,16 @@ sudo ./uninstall.sh
 Arch Linux 用户也可以直接打包安装：
 makepkg -si
 
-注意：如果系统启用了引导镜像（initramfs），安装后建议执行一次更新镜像，防止开机从旧镜像加载旧驱动：
+注意：如果系统启用了引导镜像（initramfs），根文件系统里的新驱动不会自动进入引导镜像，开机时 initramfs 中的旧副本会先被加载，导致新驱动不生效。`dkms.conf` 的 `POST_INSTALL` 钩子与 `install.sh` 现在会自动重建镜像；如果手动执行过 `dkms install`，请补一次：
+
+```bash
+# Debian/Ubuntu
+sudo update-initramfs -u -k all
+# Arch
 sudo mkinitcpio -P
+```
+
+排查技巧：用 `cat /sys/module/dwmac_phytium/srcversion` 查看运行中模块的 `srcversion`，与 `modinfo -F srcversion /lib/modules/$(uname -r)/updates/dkms/dwmac-phytium.ko.zst` 比对；不一致说明加载的是 initramfs 里的旧副本。
 
 ## 本仓库追加的补丁：长城 GW-001M1A-FTF（飞腾 FT-2000/4）DMA 修复
 

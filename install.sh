@@ -26,7 +26,8 @@ fi
 
 echo "[*] Preparing DKMS source directory at ${SRC_DIR}..."
 mkdir -p "${SRC_DIR}"
-cp -rf common.h descs.h dkms.conf dwmac-phytium.c hwif.h Makefile mmc.h stmmac.h stmmac_platform.h "${SRC_DIR}/"
+cp -rf common.h descs.h dkms.conf dwmac-phytium.c hwif.h Makefile mmc.h stmmac.h stmmac_platform.h post_install.sh "${SRC_DIR}/"
+chmod +x "${SRC_DIR}/post_install.sh"
 
 echo "[*] Registering and building via DKMS..."
 if dkms status -m "${PKG_NAME}" -v "${PKG_VER}" | grep -q "${PKG_NAME}"; then
@@ -61,6 +62,11 @@ echo "[+] Installation complete! Verifying network link..."
 ip link show enaftgm1i0 2>/dev/null || ip link show eth0 2>/dev/null || true
 
 echo ""
-echo "[!] IMPORTANT: If your system uses initramfs, consider running:"
-echo "    sudo mkinitcpio -P"
-echo "    to ensure the updated driver is bundled into the boot image."
+echo "[*] Rebuilding initramfs so the boot image picks up the new driver..."
+if command -v update-initramfs >/dev/null 2>&1; then
+    update-initramfs -u -k "${KVER}" || true
+elif command -v mkinitcpio >/dev/null 2>&1; then
+    mkinitcpio -P || true
+else
+    echo "[!] No initramfs tool found; if your boot image ships this driver, regenerate it manually."
+fi
